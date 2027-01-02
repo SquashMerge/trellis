@@ -3073,60 +3073,141 @@ fn one_maintenance_unit_releases_many_chunks_within_its_budget() {
     assert_eq!(store.status().unwrap().revision, head);
 }
 
-/// Readers wait for a unit's commit, not for the unit: it writes nothing to the index before,
-/// even when it changes more pages than the page cache holds (#2192).
+/// A store with a revision that is due for removal: each of its `files` extra files has changed
+/// since. Maintenance units have enough time to remove all of it.
+#[cfg(feature = "test-support")]
+fn store_with_due_revision(
+    files: u32,
+) -> (
+    (tempfile::TempDir, tempfile::TempDir),
+    Store,
+    trellis::store::topology::WriterGuard,
+    String,
+) {
+    let (state, root, store, cancel) = fixture();
+    let write = |value: u32| {
+        for number in 0..files {
+            fs::write(
+                root.path().join(format!("extra{number}.js")),
+                format!("function extra{number}() {{ return {value}; }}"),
+            )
+            .unwrap();
+        }
+    };
+    store.set_maintenance_unit_budget_for_tests(std::time::Duration::from_secs(60));
+    store.set_retention_clock_for_tests(1_000, 0);
+    let leader = store.publication_for_tests().unwrap();
+    write(1);
+    let baseline = store.index_baseline().unwrap();
+    let old = publish(&store, root.path(), &cancel, baseline, &leader).unwrap();
+    store.set_retention_clock_for_tests(1_001, 1);
+    write(2);
+    publish(&store, root.path(), &cancel, old, &leader).unwrap();
+    store.set_retention_clock_for_tests(1_901, 901);
+    let id = format!("pin:v1:{}:{}", old.index_generation, old.index_revision);
+    ((state, root), store, leader, id)
+}
+
+/// The state of a revision, and how many documents it has.
+#[cfg(feature = "test-support")]
+fn release_progress(db: &Connection, revision: &str) -> (String, i64) {
+    db.query_row(
+        "SELECT state,(SELECT count(*) FROM revision_documents d WHERE d.revision_id=s.revision_id)
+         FROM native_revision_supersessions s WHERE revision_id=?1",
+        [revision],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+/// Readers wait for a unit's commit, not for the unit. With SQLite's default cache of 2 MB, a
+/// unit that changes more pages locks them out before (#2192).
 #[test]
 #[cfg(feature = "test-support")]
 fn a_read_works_until_a_maintenance_unit_commits() {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use trellis::store::MaintenanceOutcome;
-    let (state, root, store, cancel) = fixture();
-    for number in 0..100 {
-        fs::write(
-            root.path().join(format!("extra{number}.js")),
-            format!("function extra{number}() {{ return {number}; }}"),
-        )
-        .unwrap();
-    }
-    store.set_maintenance_unit_budget_for_tests(std::time::Duration::from_secs(10));
-    store.set_retention_clock_for_tests(1_000, 0);
-    let leader = store.publication_for_tests().unwrap();
-    let old = publish(
-        &store,
-        root.path(),
-        &cancel,
-        store.index_baseline().unwrap(),
-        &leader,
-    )
-    .unwrap();
-    store.set_retention_clock_for_tests(1_001, 1);
-    publish(&store, root.path(), &cancel, old, &leader).unwrap();
-    store.set_retention_clock_for_tests(1_901, 901);
-    let reader = Connection::open(published_db(state.path(), root.path())).unwrap();
-    reader.busy_timeout(std::time::Duration::ZERO).unwrap();
-    // The unit changes more than these ten pages.
-    store.set_publication_cache_kib_for_tests(40);
+    let failed_read = |cache_kib: Option<i64>| {
+        let (folders, store, leader, old) = store_with_due_revision(400);
+        if let Some(kib) = cache_kib {
+            store.set_publication_cache_kib_for_tests(kib);
+        }
+        let reader = Connection::open(published_db(folders.0.path(), folders.1.path())).unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let permit = store.maintenance_try_enter().unwrap();
+        let probe = store.open_maintenance_queue_probe().unwrap();
+        let failure = RefCell::new(None);
+        // The first unit only marks the revision pending; the second releases all of it.
+        for _ in 0..2 {
+            let outcome = store
+                .maintenance_step(&leader, &permit, &probe, || {
+                    let read = reader.query_row("SELECT count(*) FROM index_metadata", [], |row| {
+                        row.get::<_, i64>(0)
+                    });
+                    if let Err(error) = read {
+                        failure.borrow_mut().get_or_insert(error);
+                    }
+                    true
+                })
+                .unwrap();
+            assert_eq!(outcome, MaintenanceOutcome::Progress);
+        }
+        assert_eq!(release_progress(&reader, &old), ("released".into(), 0));
+        failure.take().map(|error| error.to_string())
+    };
+    assert_eq!(failed_read(Some(2000)).unwrap(), "database is locked");
+    assert_eq!(failed_read(None), None);
+}
+
+/// A read that outlasts the commit's wait rolls the unit back whole. One that ends meanwhile
+/// lets it through, as new reads wait for the commit (#2192).
+#[test]
+#[cfg(feature = "test-support")]
+fn a_maintenance_commit_waits_a_moment_for_a_running_read() {
+    use trellis::store::MaintenanceOutcome;
+    let (folders, store, leader, old) = store_with_due_revision(3);
+    let path = published_db(folders.0.path(), folders.1.path());
     let permit = store.maintenance_try_enter().unwrap();
     let probe = store.open_maintenance_queue_probe().unwrap();
-    let (reads, failure) = (Cell::new(0), RefCell::new(None));
-    // The first unit only marks the revision pending; the second releases all of it.
-    for _ in 0..2 {
-        let outcome = store
-            .maintenance_step(&leader, &permit, &probe, || {
-                reads.set(reads.get() + 1);
-                let read = reader.query_row("SELECT count(*) FROM index_metadata", [], |row| {
-                    row.get::<_, i64>(0)
-                });
-                if let Err(error) = read {
-                    failure.borrow_mut().get_or_insert(error);
-                }
-                true
-            })
-            .unwrap();
-        assert_eq!(outcome, MaintenanceOutcome::Progress);
-    }
-    assert!(reads.get() > 8, "{}", reads.get());
-    assert_eq!(failure.take(), None);
+    let step = || {
+        store
+            .maintenance_step(&leader, &permit, &probe, || true)
+            .unwrap()
+    };
+    assert_eq!(step(), MaintenanceOutcome::Progress);
+    let reader = Connection::open(&path).unwrap();
+    let before = release_progress(&reader, &old);
+    assert_eq!(before, ("pending".into(), 7));
+    reader.execute_batch("BEGIN").unwrap();
+    release_progress(&reader, &old);
+    let busy = store.maintenance_sqlite_busy_attempts();
+    assert_eq!(step(), MaintenanceOutcome::Deferred);
+    assert_eq!(store.maintenance_sqlite_busy_attempts(), busy + 1);
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(release_progress(&reader, &old), before);
+
+    // This read ends once a new one has been refused twice in a row, so during the wait.
+    reader.execute_batch("BEGIN").unwrap();
+    release_progress(&reader, &old);
+    let other = Connection::open(&path).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let ended = std::thread::spawn(move || {
+        let mut refused = 0;
+        while refused < 2 {
+            let read = other.query_row("SELECT 1 FROM index_metadata", [], |_| Ok(()));
+            refused = if read.is_err() { refused + 1 } else { 0 };
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        reader.execute_batch("COMMIT").unwrap();
+        reader
+    });
+    // On a busy machine, the wait can be over before the other thread has ended the read.
+    let outcome = (0..100)
+        .map(|_| step())
+        .find(|outcome| *outcome != MaintenanceOutcome::Deferred);
+    assert_eq!(outcome, Some(MaintenanceOutcome::Progress));
+    let reader = ended.join().unwrap();
+    assert_eq!(release_progress(&reader, &old), ("released".into(), 0));
 }
 
 /// Priority is rechecked between chunks, so a higher class of work ends a unit at the next

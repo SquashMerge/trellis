@@ -1297,9 +1297,11 @@ impl DerefMut for IndexConnection {
 // the caller's verified exclusive leader guard alive across its transaction.
 /// Page cache for a publication's connection, in KiB (256 MiB).
 const PUBLICATION_CACHE_KIB: i64 = 256 * 1024;
-/// Page cache for a maintenance unit's connection, in KiB (32 MiB). A unit changes up to about
-/// 20 MiB; with SQLite's default of 2 MB it would read the same pages again and again (#2192).
-const MAINTENANCE_CACHE_KIB: i64 = 32 * 1024;
+/// Page cache for a maintenance unit's connection, in KiB (64 MiB). When changed pages fill most
+/// of it, SQLite writes them to the file before the commit, which locks readers out until the
+/// unit ends. With SQLite's default of 2 MB most units did that; the largest measured needs
+/// about 20 MiB (#2192).
+const MAINTENANCE_CACHE_KIB: i64 = 64 * 1024;
 
 enum PublicationConnection {
     Live(IndexConnection),
@@ -3809,6 +3811,27 @@ fn maintenance_sqlite_busy(error: &anyhow::Error) -> bool {
             rusqlite::Error::SqliteFailure(info, _) if matches!(info.code,
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
             })
+}
+
+/// Commits a maintenance unit. If a read is running, tries again for `MAINTENANCE_COMMIT_WAIT`
+/// while `may_wait`: after a refused COMMIT the transaction stays open, and SQLite lets no new
+/// read begin, so the running ones come to an end. Without this, a unit was rolled back again
+/// and again while reads kept coming (#2192). SQLite's own busy timeout adds up its planned
+/// pauses, not the time, and on a busy machine took five times as long.
+fn commit_maintenance_unit(tx: Transaction<'_>, mut may_wait: impl FnMut() -> bool) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match tx.execute_batch("COMMIT").map_err(anyhow::Error::from) {
+            Err(error)
+                if maintenance_sqlite_busy(&error)
+                    && started.elapsed() < MAINTENANCE_COMMIT_WAIT
+                    && may_wait() =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            outcome => return outcome,
+        }
+    }
 }
 
 fn maintenance_contention(error: &anyhow::Error) -> bool {
@@ -6475,6 +6498,10 @@ const RAW_PROOF_RELEASE_SQL: &str = "SELECT p.rowid FROM semantic_raw_captures c
 /// waiting publisher still interrupts mid-statement, and a higher class of work ends the unit
 /// at the next chunk, which rolls the unit back (#583).
 const MAINTENANCE_UNIT_BUDGET: Duration = Duration::from_millis(100);
+
+/// How long a maintenance unit's commit waits for the reads that are running. Most take less, so
+/// they can't roll a unit back (#2192).
+const MAINTENANCE_COMMIT_WAIT: Duration = Duration::from_millis(500);
 
 /// Whether a pending revision is held again and still whole. Its release starts by deleting
 /// its selections, so one that still selects a batch has had nothing released.
@@ -20990,11 +21017,7 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        // When its page cache is full, SQLite writes changed pages to the file before the commit,
-        // which locks readers out until the unit ends. This connection is only for this unit, so
-        // the changed pages can stay in memory until the commit (#2192).
-        storage_result(db.pragma_update(None, "cache_spill", "OFF"))?;
-        // Once they fill the cache, it keeps no unchanged page, and each is read again.
+        // This connection is only for this unit, and so is the larger cache.
         let cache_kib = self.publication_cache_kib.load(Ordering::Acquire);
         let cache_kib = cache_kib.min(MAINTENANCE_CACHE_KIB);
         storage_result(db.pragma_update(None, "cache_size", -cache_kib))?;
@@ -21038,7 +21061,9 @@ impl Store {
                 if !progress.check() || !self.maintenance_priority(permit, probe, &mut priority) {
                     return Ok(MaintenanceOutcome::Deferred);
                 }
-                tx.commit()?;
+                commit_maintenance_unit(tx, || {
+                    progress.check() && self.maintenance_priority(permit, probe, &mut priority)
+                })?;
                 return Ok(if collected {
                     MaintenanceOutcome::Progress
                 } else {
@@ -21115,7 +21140,9 @@ impl Store {
             if !progress.check() || !self.maintenance_priority(permit, probe, &mut priority) {
                 return Ok(MaintenanceOutcome::Deferred);
             }
-            tx.commit()?;
+            commit_maintenance_unit(tx, || {
+                progress.check() && self.maintenance_priority(permit, probe, &mut priority)
+            })?;
             Ok(MaintenanceOutcome::Progress)
         })();
         drop(progress_guard);

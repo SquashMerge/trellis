@@ -671,8 +671,8 @@ semantic_pending_selections(base_captured_pin) -> native_revisions(id)
 semantic_pending_selections(basis_pin) -> native_revisions(id)
 semantic_pending_selections(captured_pin) -> native_revisions(id)
 semantic_catchup_commits(target_revision_id) -> native_revisions(id)
-# The child table has one small row for each type checker and revision, and an old revision
-# is removed after 15 minutes.
+# The child table has one small row for each type checker and each revision not yet removed.
+# That can begin 15 minutes after a revision was replaced, so there are only a few.
 semantic_pending_selections(base_batch_id) -> semantic_raw_batches(batch_id)
 semantic_pending_selections(batch_id) -> semantic_raw_batches(batch_id)
 # An index finds the rows of one file, payload or revision, and these are deleted before the
@@ -703,11 +703,12 @@ revision_documents(vid,language,path) -> document_versions(vid,language,path)
 fn every_foreign_key_finds_its_children_by_index() {
     // SQLite compares as the parent's column does, and the query below as the child's. These are
     // the same if both have the same type and no column has a collation of its own.
-    let collations = CACHE_SCHEMA_V71.matches("COLLATE").count();
-    assert_eq!(
-        collations,
-        CACHE_SCHEMA_V71.matches("COLLATE BINARY").count()
-    );
+    let schema = CACHE_SCHEMA_V71.to_ascii_uppercase();
+    let mut words = schema.split_whitespace();
+    while words.any(|word| word == "COLLATE") {
+        let collation = words.next().unwrap();
+        assert!(collation.starts_with("BINARY"), "{collation}");
+    }
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     let keys: Vec<(String, String, String, bool)> = db
