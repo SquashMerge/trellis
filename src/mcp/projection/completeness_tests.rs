@@ -2533,7 +2533,7 @@ fn evidence_alone_keeps_what_was_found_for_the_modules() {
 }
 
 /// #2154: the last look is before a publication writes its rows. A file that appears or goes
-/// away after it counts from the next publication on, for a local and for a full one. It is in
+/// away between the looks counts at once, and after them from the next publication on, for a local and for a full one. It is in
 /// an ignored folder: a change in a captured one stops the publication.
 #[test]
 fn a_module_file_that_changes_before_the_commit_counts_from_the_next_publication() {
@@ -2552,7 +2552,8 @@ fn a_module_file_that_changes_before_the_commit_counts_from_the_next_publication
         assert_eq!(blocking(&store, pin, None), []);
         let gap = [("src/lib.rs".to_owned(), 2, "include")];
         let hidden = workspace.path().join("src/lib/hidden.rs");
-        let publish = |text: &str| {
+        // `between` runs after the first look and before the last.
+        let publish = |text: &str, between: &(dyn Fn() + Sync)| {
             std::fs::write(workspace.path().join("src/target.rs"), text).unwrap();
             let mut options = crate::indexer::IndexOptions::new(workspace.path().to_owned());
             if full {
@@ -2563,7 +2564,13 @@ fn a_module_file_that_changes_before_the_commit_counts_from_the_next_publication
                 &store,
                 &options,
                 &crate::model::CancelFlag::default(),
-                |_| {},
+                |progress| {
+                    if progress.phase.starts_with("mode:") {
+                        let mode = if full { "mode:full" } else { "mode:local" };
+                        assert_eq!(progress.phase, mode);
+                        between();
+                    }
+                },
             )
             .unwrap();
             next
@@ -2572,7 +2579,7 @@ fn a_module_file_that_changes_before_the_commit_counts_from_the_next_publication
         store.set_publication_before_commit_hook_for_tests(move || {
             std::fs::write(at, "fn h() { crate::target::Target(); }\n").unwrap();
         });
-        let first = publish("pub fn Target() {}\n\n");
+        let first = publish("pub fn Target() {}\n\n", &|| {});
         assert!(hidden.exists());
         assert_eq!(blocking(&store, first, None), [], "{full}");
 
@@ -2580,12 +2587,19 @@ fn a_module_file_that_changes_before_the_commit_counts_from_the_next_publication
         store.set_publication_before_commit_hook_for_tests(move || {
             std::fs::remove_file(at).unwrap();
         });
-        let second = publish("pub fn Target() {}\n\n\n");
+        let second = publish("pub fn Target() {}\n\n\n", &|| {});
         assert!(!hidden.exists());
         assert_eq!(blocking(&store, second, None), gap, "{full}");
 
-        let third = publish("pub fn Target() {}\n");
+        let third = publish("pub fn Target() {}\n", &|| {});
         assert_eq!(blocking(&store, third, None), [], "{full}");
+
+        let add = || std::fs::write(&hidden, "").unwrap();
+        let fourth = publish("pub fn Target() {}\n\n", &add);
+        assert_eq!(blocking(&store, fourth, None), gap, "{full}");
+        let remove = || std::fs::remove_file(&hidden).unwrap();
+        let fifth = publish("pub fn Target() {}\n", &remove);
+        assert_eq!(blocking(&store, fifth, None), [], "{full}");
     }
 }
 

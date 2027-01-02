@@ -167,10 +167,44 @@ fn a_name_is_the_indexed_one_only_if_it_is_spelled_the_same() {
             "src/caf\u{e9}.rs",
             "src/a/cafe\u{301}/mod.rs",
         ),
+        // The small and the capital sharp s.
+        ("mod \u{df};", "src/\u{df}.rs", "src/a/\u{1e9e}/mod.rs"),
+        ("mod \u{df};", "src/\u{df}.rs", "src/a/\u{1e9e}.rs"),
         ("mod stra\u{df}e;", "src/stra\u{df}e.rs", "src/a/STRASSE.rs"),
     ] {
         let files = [("src/a.rs", module), (file, X), (decoy, X)];
         assert_eq!(unclear(&files, &["src/a.rs", file]).len(), 1, "{decoy}");
+    }
+}
+
+/// Every letter has the form of its lower and upper case, and of each Unicode form.
+#[test]
+fn a_letter_has_the_folded_form_of_its_other_forms() {
+    use icu_normalizer::ComposingNormalizerBorrowed;
+    let composed = ComposingNormalizerBorrowed::new_nfc();
+    let decomposed = DecomposingNormalizerBorrowed::new_nfd();
+    for letter in '\0'..=char::MAX {
+        let text = letter.to_string();
+        let form = folded(&text);
+        let title: String = letter.to_uppercase().flat_map(char::to_lowercase).collect();
+        for other in [
+            letter.to_lowercase().to_string(),
+            letter.to_uppercase().to_string(),
+            title,
+            composed.normalize(&text).into_owned(),
+            decomposed.normalize(&text).into_owned(),
+        ] {
+            assert_eq!(folded(&other), form, "{letter:?} {other:?}");
+        }
+    }
+    // The final sigma, a ligature, the dotless i, and the capital i with a dot.
+    for (one, other) in [
+        ("\u{3c2}", "\u{3c3}"),
+        ("\u{fb01}", "FI"),
+        ("\u{131}", "I"),
+        ("\u{130}", "i\u{307}"),
+    ] {
+        assert_eq!(folded(one), folded(other));
     }
 }
 
@@ -326,6 +360,9 @@ fn a_form_of_mod_the_rule_does_not_read_is_unclear() {
         "#[path = \"/x.rs\"] mod x;",
         "#[path = \"../../x.rs\"] mod x;",
         "#[path = \"..\"] mod x;",
+        "#[path = \"x.rs/\"] mod x;",
+        "#[path = \"x.rs/.\"] mod x;",
+        "#[path = \"x.rs/..\"] mod x;",
         "#[path = \"\"] mod x;",
         "#[path = concat!(\"x\", \".rs\")] mod x;",
         "#[r#path = \"x.rs\"] mod x;",
@@ -523,23 +560,93 @@ fn a_look_opens_each_folder_once() {
 fn a_limit_of_a_look_leaves_a_module_unclear() {
     let files = [("src/a.rs", "mod x;"), ("src/x.rs", X)];
     let (dir, sources) = checkout(&files, &["src/a.rs", "src/x.rs"]);
-    // Two folders, with one name and two.
-    for (folders, names, expected) in [(2, 3, None), (1, 3, Some(0)), (2, 2, Some(0))] {
+    // Two folders, with one name and two. The paths of the four candidates have twelve names.
+    for (places, folders, names, expected) in [
+        (12, 2, 3, None),
+        (12, 1, 3, Some(0)),
+        (12, 2, 2, Some(0)),
+        (11, 2, 3, Some(0)),
+    ] {
         let modules = ModuleFiles::default();
         let cancel = CancelFlag::default();
-        let limits = Limits { folders, names };
+        let limits = Limits {
+            places,
+            folders,
+            names,
+        };
         modules
             .look_within(dir.path(), &sources, limits, &cancel)
             .unwrap();
         modules.settle(dir.path(), &cancel).unwrap();
         let found = modules.unclear("src/a.rs").unwrap();
-        assert_eq!(found, expected, "{folders} {names}");
+        assert_eq!(found, expected, "{places} {folders} {names}");
     }
+    // A path past a limit, or that leaves the checkout, adds nothing.
+    let mut places = Places::new(10);
+    let indexed = BTreeSet::new();
+    for path in [
+        "a/../".repeat(6) + "x.rs",
+        "a/../../x.rs".into(),
+        "a/".repeat(DEPTH + 1) + "x",
+    ] {
+        assert!(places.ways(&["a/x.rs".into(), path], &indexed).is_none());
+        assert_eq!((places.all.len(), places.left), (1, 10));
+    }
+    assert!(places.ways(&["a/../x.rs".into()], &indexed).is_some());
+    assert_eq!((places.all.len(), places.left), (3, 7));
+    // Siblings are read in the order of their names, whatever the order of the modules.
+    let text =
+        "#[path = \"c/x.rs\"] mod c; #[path = \"a/x.rs\"] mod a; #[path = \"b/x.rs\"] mod b;";
+    let files = [("m.rs", text), ("a/x.rs", X), ("b/x.rs", X), ("c/x.rs", X)];
+    let (dir, sources) = checkout(&files, &files.map(|(path, _)| path));
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let record = opened.clone();
+    with_look_hook(
+        move |path| record.borrow_mut().push(path.to_owned()),
+        || {
+            let cancel = CancelFlag::default();
+            ModuleFiles::default()
+                .look(dir.path(), &sources, &cancel)
+                .unwrap();
+        },
+    );
+    assert_eq!(*opened.borrow(), ["", "a", "b", "c"]);
     for (depth, expected) in [(DEPTH, 0), (DEPTH + 1, 1)] {
         let folder = vec!["d"; depth].join("/");
         let text = format!("#[path = \"{folder}/x.rs\"] mod x;");
         let file = format!("{folder}/x.rs");
         let files = [("a.rs", text.as_str()), (&file, X)];
         assert_eq!(unclear(&files, &["a.rs", &file]).len(), expected, "{depth}");
+    }
+}
+
+/// A look that is cancelled while it reads a folder, the last one too, fails as cancelled.
+#[test]
+fn a_look_stops_within_a_folder() {
+    let files = [("src/a.rs", "mod x;"), ("src/x.rs", X)];
+    let (dir, sources) = checkout(&files, &["src/a.rs", "src/x.rs"]);
+    for settling in [false, true] {
+        let modules = ModuleFiles::default();
+        let cancel = CancelFlag::default();
+        if settling {
+            modules.look(dir.path(), &sources, &cancel).unwrap();
+        }
+        let flag = cancel.clone();
+        let result = with_look_hook(
+            move |path| {
+                if path == "src" {
+                    flag.store(true, Ordering::Release);
+                }
+            },
+            || {
+                if settling {
+                    modules.settle(dir.path(), &cancel)
+                } else {
+                    modules.look(dir.path(), &sources, &cancel)
+                }
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "indexing cancelled");
+        assert!(modules.unclear("src/a.rs").is_err());
     }
 }

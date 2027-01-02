@@ -34,8 +34,10 @@ const DECLARATIONS: usize = 200_000;
 const PATH_BYTES: usize = 4096;
 /// How many folders below the root a path may lead. A look holds one handle for each.
 const DEPTH: usize = 64;
-/// How many folders one look opens, and how many names it reads. A folder past these isn't read.
+/// How many places the candidates may have together, how many folders one look opens, and how
+/// many names it reads. What is past these isn't looked up.
 const LIMITS: Limits = Limits {
+    places: 500_000,
     folders: 200_000,
     names: 2_000_000,
 };
@@ -142,7 +144,10 @@ fn spelled(text: &[u8], macros: &[Range<usize>]) -> Vec<usize> {
             _ => None,
         };
     }
-    places.retain(|at| !macros.iter().any(|range| range.contains(at)));
+    places.retain(|&at| {
+        let before = macros.partition_point(|range| range.start <= at);
+        before == 0 || macros[before - 1].end <= at
+    });
     if lexer.uncertain() {
         places.extend(mods(text).find(|&at| at >= read));
     }
@@ -179,6 +184,7 @@ fn declared(text: &str, cancel: &CancelFlag) -> Result<Vec<Module>> {
     // inline module without a path attribute, and their path isn't too long.
     let mut nodes: Vec<(Node<'_>, Option<Arc<str>>)> = vec![(tree.root_node(), Some("".into()))];
     while let Some((node, inline)) = nodes.pop() {
+        check(cancel)?;
         let bytes = |node: Node<'_>| &text.as_bytes()[node.byte_range()];
         let mut cursor = node.walk();
         let children: Vec<_> = node.children(&mut cursor).collect();
@@ -263,6 +269,7 @@ fn whole_macros(root: Node<'_>) -> Vec<Range<usize>> {
         let mut cursor = node.walk();
         nodes.extend(node.children(&mut cursor));
     }
+    found.sort_unstable_by_key(|range| range.start);
     found
 }
 
@@ -296,7 +303,13 @@ fn remembered(file: &SourceFile, cancel: &CancelFlag) -> Result<Arc<Vec<Module>>
     Ok(modules)
 }
 
-/// A name in the form that two names share if they differ only in case or in Unicode form.
+fn check(cancel: &CancelFlag) -> Result<()> {
+    anyhow::ensure!(!cancel.load(Ordering::Acquire), "indexing cancelled");
+    Ok(())
+}
+
+/// A name in the form that two names share if they differ only in case or in Unicode form. Lower
+/// case comes first too: only so do `ß` and its capital `ẞ` both become `ss`.
 fn folded(name: &str) -> String {
     if name.is_ascii() {
         return name.to_ascii_lowercase();
@@ -305,6 +318,7 @@ fn folded(name: &str) -> String {
     let cased: String = form
         .normalize(name)
         .chars()
+        .flat_map(char::to_lowercase)
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
         .collect();
@@ -314,10 +328,10 @@ fn folded(name: &str) -> String {
 /// A path that some candidate has or leads through.
 struct Place {
     name: String,
-    /// The places looked for in this one, by their folded names.
-    inside: HashMap<String, Vec<usize>>,
+    /// The places looked for in this one, by their folded names, so that each look goes through
+    /// them in the same order.
+    inside: BTreeMap<String, Vec<usize>>,
     parent: usize,
-    depth: usize,
     /// Whether a candidate leads through it.
     entered: bool,
     /// Whether an indexed Rust file has exactly this path.
@@ -330,7 +344,7 @@ enum Found {
     Absent,
     File,
     /// A real folder that was read.
-    Folder(Stamp),
+    Folder(Box<Stamp>),
     /// A real folder that wasn't read, or couldn't be.
     Unread,
     /// Anything else, also what a look didn't come to.
@@ -341,77 +355,107 @@ enum Found {
 /// above each is on the way too.
 type Way = Vec<usize>;
 
+/// How many names and `..` the path has, or none if it leaves the checkout, doesn't end in a
+/// name, or is too long or too deep.
+fn parts(path: &str) -> Option<usize> {
+    // After `/` or `/.` at its end, the path would need a folder there.
+    let (folders, last) = path.rsplit_once('/').unwrap_or(("", path));
+    if path.len() > PATH_BYTES || matches!(last, "" | "." | "..") {
+        return None;
+    }
+    let (mut parts, mut depth) = (1, 0);
+    for name in folders.split('/') {
+        depth = match name {
+            "" | "." => continue,
+            ".." if depth == 0 => return None,
+            ".." => depth - 1,
+            _ if depth == DEPTH => return None,
+            _ => depth + 1,
+        };
+        parts += 1;
+    }
+    Some(parts)
+}
+
 /// Every place a capture's modules can mean. The first is the root.
-struct Places(Vec<Place>);
+struct Places {
+    all: Vec<Place>,
+    /// How many more there may be. A folder that a `..` leaves counts each time.
+    left: usize,
+}
 
 impl Places {
-    fn new() -> Self {
-        let mut places = Self(Vec::new());
-        places.add(0, String::new());
-        places.0[0].depth = 0;
-        places.0[0].entered = true;
-        places
+    fn new(left: usize) -> Self {
+        let root = Place {
+            name: String::new(),
+            inside: BTreeMap::new(),
+            parent: 0,
+            entered: true,
+            indexed: false,
+        };
+        let all = vec![root];
+        Self { all, left }
     }
 
-    fn add(&mut self, parent: usize, name: String) -> usize {
-        let depth = self.0.get(parent).map_or(0, |parent| parent.depth + 1);
-        self.0.push(Place {
-            name,
-            inside: HashMap::new(),
+    /// The ways to `paths`. None, and nothing is added, if one of them leaves the checkout,
+    /// doesn't end in a name, or is past a limit.
+    fn ways(&mut self, paths: &[String], indexed: &BTreeSet<String>) -> Option<Vec<Way>> {
+        let parts = paths
+            .iter()
+            .map(|path| parts(path))
+            .sum::<Option<usize>>()?;
+        if parts > self.left {
+            return None;
+        }
+        Some(paths.iter().map(|path| self.way(path, indexed)).collect())
+    }
+
+    /// The way to `path`, which has passed [`parts`].
+    fn way(&mut self, path: &str, indexed: &BTreeSet<String>) -> Way {
+        let (folders, last) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut way = Vec::new();
+        let mut at = 0;
+        for name in folders.split('/') {
+            match name {
+                "" | "." => {}
+                ".." => {
+                    self.left -= 1;
+                    way.push(at);
+                    at = self.all[at].parent;
+                }
+                _ => {
+                    at = self.inside(at, name);
+                    self.all[at].entered = true;
+                }
+            }
+        }
+        let file = self.inside(at, last);
+        self.all[file].indexed = indexed.contains(&self.path(file));
+        way.push(file);
+        way
+    }
+
+    /// The place `name` in `parent`.
+    fn inside(&mut self, parent: usize, name: &str) -> usize {
+        let key = folded(name);
+        let same = self.all[parent].inside.get(&key);
+        let known = same
+            .into_iter()
+            .flatten()
+            .find(|&&at| self.all[at].name == name);
+        if let Some(&known) = known {
+            return known;
+        }
+        self.left -= 1;
+        let at = self.all.len();
+        self.all.push(Place {
+            name: name.to_owned(),
+            inside: BTreeMap::new(),
             parent,
-            depth,
             entered: false,
             indexed: false,
         });
-        self.0.len() - 1
-    }
-
-    /// The way to `path`, or none if it leaves the checkout, doesn't end in a name, or is too
-    /// long.
-    fn way(&mut self, path: &str, indexed: &BTreeSet<String>) -> Option<Way> {
-        if path.len() > PATH_BYTES {
-            return None;
-        }
-        let parts: Vec<_> = path
-            .split('/')
-            .filter(|part| !matches!(*part, "" | "."))
-            .collect();
-        let (last, folders) = parts.split_last().filter(|(last, _)| **last != "..")?;
-        let mut way = Vec::new();
-        let mut at = 0;
-        for name in folders {
-            if *name == ".." {
-                if at == 0 {
-                    return None;
-                }
-                way.push(at);
-                at = self.0[at].parent;
-                continue;
-            }
-            at = self.inside(at, name);
-            if self.0[at].depth > DEPTH {
-                return None;
-            }
-            self.0[at].entered = true;
-        }
-        let file = self.inside(at, last);
-        self.0[file].indexed = indexed.contains(&self.path(file));
-        way.push(file);
-        Some(way)
-    }
-
-    fn inside(&mut self, parent: usize, name: &str) -> usize {
-        let key = folded(name);
-        let same = self.0[parent].inside.get(&key);
-        if let Some(&known) = same
-            .into_iter()
-            .flatten()
-            .find(|&&at| self.0[at].name == name)
-        {
-            return known;
-        }
-        let at = self.add(parent, name.to_owned());
-        self.0[parent].inside.entry(key).or_default().push(at);
+        self.all[parent].inside.entry(key).or_default().push(at);
         at
     }
 
@@ -419,7 +463,7 @@ impl Places {
     fn down_to(&self, mut at: usize) -> Vec<usize> {
         let mut places = vec![at];
         while at != 0 {
-            at = self.0[at].parent;
+            at = self.all[at].parent;
             places.push(at);
         }
         places.reverse();
@@ -428,13 +472,14 @@ impl Places {
 
     fn path(&self, at: usize) -> String {
         let places = self.down_to(at);
-        let names: Vec<_> = places[1..].iter().map(|&at| &*self.0[at].name).collect();
+        let names: Vec<_> = places[1..].iter().map(|&at| &*self.all[at].name).collect();
         names.join("/")
     }
 }
 
 #[derive(Clone, Copy)]
 struct Limits {
+    places: usize,
     folders: usize,
     names: usize,
 }
@@ -456,7 +501,7 @@ impl<'a> Look<'a> {
     ) -> Result<Vec<Found>> {
         let mut look = Look {
             places,
-            found: vec![Found::Other; places.0.len()],
+            found: vec![Found::Other; places.all.len()],
             left: limits,
             cancel,
         };
@@ -466,7 +511,7 @@ impl<'a> Look<'a> {
 
     /// Opens and reads the folder `at`, then those in it that a candidate leads through.
     fn folder(&mut self, at: usize, open: &dyn Fn() -> std::io::Result<OpenFolder>) -> Result<()> {
-        anyhow::ensure!(!self.cancel.load(Ordering::Acquire), "indexing cancelled");
+        check(self.cancel)?;
         self.found[at] = Found::Unread;
         if self.left.folders == 0 {
             return Ok(());
@@ -477,12 +522,14 @@ impl<'a> Look<'a> {
         let Ok(mut folder) = open() else {
             return Ok(());
         };
-        let Some(read) = self.read(at, &mut folder) else {
+        let read = self.read(at, &mut folder);
+        check(self.cancel)?;
+        let Some(read) = read else {
             return Ok(());
         };
-        self.found[at] = Found::Folder(read);
-        for &inside in self.places.0[at].inside.values().flatten() {
-            let place = &self.places.0[inside];
+        self.found[at] = Found::Folder(Box::new(read));
+        for &inside in self.places.all[at].inside.values().flatten() {
+            let place = &self.places.all[inside];
             if place.entered && self.found[inside] == Found::Unread {
                 self.folder(inside, &|| folder.child(&place.name))?;
             }
@@ -491,19 +538,20 @@ impl<'a> Look<'a> {
     }
 
     /// Reads the names in the folder `at`: its stamp, or none if it can't be read, changes
-    /// meanwhile, or has more names than are left.
+    /// meanwhile, has more names than are left, or the look is cancelled.
     fn read(&mut self, at: usize, folder: &mut OpenFolder) -> Option<Stamp> {
         let before = stamp(&folder.metadata().ok()?);
-        let inside = &self.places.0[at].inside;
+        let inside = &self.places.all[at].inside;
         let mut found: HashMap<usize, Found> = HashMap::new();
         if !inside.is_empty() {
             while let Some((entry, kind)) = folder.next_entry().ok()? {
                 self.left.names = self.left.names.checked_sub(1)?;
+                check(self.cancel).ok()?;
                 let Ok(name) = entry.to_str() else {
                     continue;
                 };
                 for &place in inside.get(&folded(name)).into_iter().flatten() {
-                    if self.places.0[place].name == name {
+                    if self.places.all[place].name == name {
                         let kind = match kind.map_or_else(|| folder.kind(&entry), Ok).ok()? {
                             Kind::File => Found::File,
                             Kind::Folder => Found::Unread,
@@ -560,8 +608,7 @@ impl Candidates {
         });
         Candidates {
             at: module.at,
-            ways: paths
-                .and_then(|paths| paths.iter().map(|path| places.way(path, indexed)).collect()),
+            ways: paths.and_then(|paths| places.ways(&paths, indexed)),
         }
     }
 
@@ -582,7 +629,7 @@ impl Candidates {
                 match now[at] {
                     Found::Absent => break,
                     Found::Folder(_) if !file => {}
-                    Found::File if file && places.0[at].indexed => indexed = true,
+                    Found::File if file && places.all[at].indexed => indexed = true,
                     _ => return false,
                 }
             }
@@ -643,9 +690,9 @@ impl ModuleFiles {
             cancel,
             |_, file| remembered(file, cancel),
         );
-        anyhow::ensure!(!cancel.load(Ordering::Acquire), "indexing cancelled");
+        check(cancel)?;
         let mut count = 0;
-        let mut places = Places::new();
+        let mut places = Places::new(limits.places);
         let mut modules = Vec::new();
         for (file, declared) in rust.iter().zip(declared) {
             let declared = declared.ok_or_else(|| anyhow::anyhow!("indexing cancelled"))??;
@@ -659,9 +706,12 @@ impl ModuleFiles {
                     })
                     .collect()
             } else {
-                let all = declared.iter();
-                all.map(|module| Candidates::new(&file.path, module, &mut places, &indexed))
-                    .collect()
+                let all = declared.iter().map(|module| {
+                    check(cancel)?;
+                    let places = &mut places;
+                    Ok(Candidates::new(&file.path, module, places, &indexed))
+                });
+                all.collect::<Result<_>>()?
             };
             if !candidates.is_empty() {
                 modules.push((file.path.clone(), candidates));
@@ -703,13 +753,17 @@ impl ModuleFiles {
                 Look::take(root, &state.places, state.limits, cancel)?,
             );
         }
-        let unclear = state.modules.iter().filter_map(|(path, modules)| {
-            modules
-                .iter()
-                .find(|module| !module.clear(&state.places, &before, &state.found))
-                .map(|module| (path.clone(), module.at))
-        });
-        state.unclear = Some(unclear.collect());
+        let mut unclear = BTreeMap::new();
+        for (path, modules) in &state.modules {
+            for module in modules {
+                check(cancel)?;
+                if !module.clear(&state.places, &before, &state.found) {
+                    unclear.insert(path.clone(), module.at);
+                    break;
+                }
+            }
+        }
+        state.unclear = Some(unclear);
         Ok(())
     }
 
