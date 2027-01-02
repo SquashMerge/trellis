@@ -3073,6 +3073,64 @@ fn one_maintenance_unit_releases_many_chunks_within_its_budget() {
     assert_eq!(store.status().unwrap().revision, head);
 }
 
+/// Readers wait for a unit's commit, not for the unit: it writes nothing to the index before,
+/// even when it changes more pages than the page cache holds (#2192).
+#[test]
+#[cfg(feature = "test-support")]
+fn a_read_works_until_a_maintenance_unit_commits() {
+    use std::cell::{Cell, RefCell};
+    use trellis::store::MaintenanceOutcome;
+    let (state, root, store, cancel) = fixture();
+    for number in 0..100 {
+        fs::write(
+            root.path().join(format!("extra{number}.js")),
+            format!("function extra{number}() {{ return {number}; }}"),
+        )
+        .unwrap();
+    }
+    store.set_maintenance_unit_budget_for_tests(std::time::Duration::from_secs(10));
+    store.set_retention_clock_for_tests(1_000, 0);
+    let leader = store.publication_for_tests().unwrap();
+    let old = publish(
+        &store,
+        root.path(),
+        &cancel,
+        store.index_baseline().unwrap(),
+        &leader,
+    )
+    .unwrap();
+    store.set_retention_clock_for_tests(1_001, 1);
+    publish(&store, root.path(), &cancel, old, &leader).unwrap();
+    store.set_retention_clock_for_tests(1_901, 901);
+    let reader = Connection::open(published_db(state.path(), root.path())).unwrap();
+    reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+    // The file's own cache size, which each new connection uses: 10 pages.
+    reader
+        .pragma_update(None, "default_cache_size", 10)
+        .unwrap();
+    let permit = store.maintenance_try_enter().unwrap();
+    let probe = store.open_maintenance_queue_probe().unwrap();
+    let (reads, failure) = (Cell::new(0), RefCell::new(None));
+    // The first unit only marks the revision pending; the second releases all of it.
+    for _ in 0..2 {
+        let outcome = store
+            .maintenance_step(&leader, &permit, &probe, || {
+                reads.set(reads.get() + 1);
+                let read = reader.query_row("SELECT count(*) FROM index_metadata", [], |row| {
+                    row.get::<_, i64>(0)
+                });
+                if let Err(error) = read {
+                    failure.borrow_mut().get_or_insert(error);
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(outcome, MaintenanceOutcome::Progress);
+    }
+    assert!(reads.get() > 8, "{}", reads.get());
+    assert_eq!(failure.take(), None);
+}
+
 /// Priority is rechecked between chunks, so a higher class of work ends a unit at the next
 /// chunk rather than when its budget passes (#583).
 #[test]

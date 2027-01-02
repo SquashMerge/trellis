@@ -20987,6 +20987,10 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
+        // When its page cache is full, SQLite writes changed pages to the file before the commit,
+        // which locks readers out until the unit ends. This connection is only for this unit, so
+        // the changed pages can stay in memory until the commit (#2192).
+        storage_result(db.pragma_update(None, "cache_spill", "OFF"))?;
         if !self.maintenance_priority(permit, probe, &mut priority) {
             return Ok(MaintenanceOutcome::Deferred);
         }
