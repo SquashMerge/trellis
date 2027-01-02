@@ -485,6 +485,11 @@ impl Session {
     pub fn reply(&mut self) -> Value {
         next_reply(self.reader.as_mut().unwrap())
     }
+    pub fn cancel(&mut self, id: u64) {
+        let params = json!({"requestId":id});
+        let cancelled = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":params});
+        writeln!(self.client.as_mut().unwrap(), "{cancelled}").unwrap();
+    }
     pub fn ask(&mut self, name: &str, arguments: Value) -> Value {
         let reply = self.request("tools/call", json!({"name":name,"arguments":arguments}));
         assert!(reply.get("error").is_none(), "{reply}");

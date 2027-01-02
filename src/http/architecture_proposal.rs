@@ -291,11 +291,7 @@ impl DaemonState {
             Err(error) if contention(&error) => {
                 requeue(&mut state);
                 drop(state);
-                let key = super::CoreKey {
-                    pin: head,
-                    rules_hash: live.map(|config| config.content_hash.clone()),
-                };
-                owner.retry_later(Some(key), &error);
+                owner.retry_later(|_| ());
                 return;
             }
             Err(error) => {

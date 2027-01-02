@@ -3411,7 +3411,7 @@ fn catalog_rejects_contradictory_unresolved_and_resolved_failures() {
     }
 }
 
-fn git_selection(dir: &Path, args: &[&str]) {
+pub(crate) fn git_selection(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .current_dir(dir)
         .args(args)

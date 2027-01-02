@@ -19,9 +19,9 @@ pub struct ArchitectureBuilding {
     /// #1376 part 2: the digest of the proposal being built over `pin`, when the read waits
     /// for a proposal's core rather than the revision's own.
     pub(crate) proposal: Option<String>,
-    /// How many reads of the head and its rules had begun when Explore found the core missing
-    /// (#2182): only a later one proves that the pin or the rules are replaced. `None` when an
-    /// Explore read found them replaced already; other tools do not use it.
+    /// How many reads of the head and its rules had begun before the Explore read that found
+    /// the core missing (#2182): only a later one proves that they are replaced. `None` when
+    /// they are replaced already; other tools do not use it.
     pub(crate) since: Option<u64>,
 }
 

@@ -1669,12 +1669,9 @@ mod tests {
                 .expect("the deferred head has no core");
             let building = error.downcast_ref::<ArchitectureBuilding>().unwrap();
             assert_eq!(state.architecture_builds_for_tests(), builds);
-            let still = state.architecture_published_still_building(
-                building,
-                crate::testing::HANG_BACKSTOP,
-                &mut || Ok(()),
-            );
-            assert!(still.is_none());
+            let bound = crate::testing::HANG_BACKSTOP;
+            let waited = state.architecture_explore_wait(building, bound, &mut || Ok(()));
+            assert!(waited.unwrap().is_none());
             let core = state
                 .architecture_look_up(pin, CoreRules::Exactly(None))
                 .unwrap();
@@ -1782,6 +1779,44 @@ mod tests {
         reach(&points, "architecture_deferred_to_catchup");
         basis.state.await_architecture_idle_for_tests();
         assert_eq!(basis.state.architecture_builds_for_tests(), 0);
+    }
+
+    /// #2182: one unanswered question does not make the owner build after each further edit: the
+    /// request ends with the head it was for, and the next heads are left to their catch-up.
+    /// A call that still needs the newest one at its deadline asks for it then.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn edits_after_a_question_are_left_to_the_catch_up_until_its_deadline() {
+        use crate::http::architecture::{CoreNeed, Overdue};
+        let (basis, points, first) = deferred_head();
+        let state = &basis.state;
+        let mut newest = first;
+        for edit in ["1", "2", "3"] {
+            let (held, release) = owner_points_held(state, "architecture_step_started");
+            state.architecture_note(&missing(newest));
+            reach(&held, "architecture_step_started");
+            newest = native_edit(&basis, &format!("function f(){{g();}} // {edit}\n"));
+            drop(release);
+            reach(&held, "architecture_deferred_to_catchup");
+            state.await_architecture_idle_for_tests();
+        }
+        drop(points);
+        assert_eq!(state.architecture_builds_for_tests(), 0);
+        let waited = crate::http::architecture::ArchitectureBuilding {
+            since: Some(0),
+            ..missing(first)
+        };
+        let overdue = |need| state.architecture_overdue(&waited, None, |_| need);
+        assert!(overdue(CoreNeed::Unknown).is_none());
+        state.await_architecture_idle_for_tests();
+        assert_eq!(state.architecture_builds_for_tests(), 0);
+        let Some(Overdue::Building(building)) = overdue(CoreNeed::Exact) else {
+            panic!("the held back head is asked for");
+        };
+        assert_eq!(building.pin, newest);
+        state.await_architecture_idle_for_tests();
+        assert_eq!(state.architecture_builds_for_tests(), 1);
+        assert!(basis.store.pending_semantic_target().unwrap().is_some());
     }
 
     /// What an Explore read of `pin` without a rules file finds while its core is missing.

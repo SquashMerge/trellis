@@ -137,28 +137,14 @@ impl CheckoutRuntime {
     /// Explore's wait once its attempt has ended: it asks the owner for a core that no build is
     /// making (#2182). Unlike the ordinary Architecture wait, it never waits for a newer head's
     /// core: Explore admits that head first.
-    pub fn explore_architecture_still_building(
+    pub(crate) fn explore_architecture_wait(
         &self,
         building: &crate::http::architecture::ArchitectureBuilding,
         wait: Duration,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
-    ) -> Option<crate::http::architecture::ArchitectureBuilding> {
-        self.resources()
-            .ok()?
-            .scheduler
-            .architecture_published_still_building(building, wait, check)
-    }
-
-    /// What a call that waited for `building` answers when its new read is not finished at the
-    /// deadline (#2182).
-    pub(crate) fn explore_architecture_overdue(
-        &self,
-        building: &crate::http::architecture::ArchitectureBuilding,
-        expected: Option<IndexPin>,
-        needed: impl FnOnce(bool) -> bool,
-    ) -> Option<crate::http::architecture::Overdue> {
-        let scheduler = self.resources().ok()?.scheduler.clone();
-        scheduler.architecture_overdue(building, expected, needed)
+    ) -> anyhow::Result<Option<crate::http::architecture::ArchitectureBuilding>> {
+        let scheduler = self.resources()?.scheduler.clone();
+        scheduler.architecture_explore_wait(building, wait, check)
     }
 
     /// Explore has already resolved membership at this admission. Reuse measured rows

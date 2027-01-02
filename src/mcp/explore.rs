@@ -6,7 +6,7 @@ pub(super) use project::TEXT_PAGE_BYTES;
 mod read;
 mod short;
 mod structure;
-pub(super) use read::always_needs_core;
+pub(super) use read::core_need;
 pub(super) use read::rust_module_path;
 pub(super) use read::showable;
 

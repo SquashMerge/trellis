@@ -211,13 +211,27 @@ enum Change {
     Nothing,
 }
 
+/// What else is so when the deadline comes.
+#[derive(Clone, Copy, PartialEq)]
+enum AtDeadline {
+    Quiet,
+    /// Another call holds the owner's lock.
+    OwnerBusy,
+    /// Another directory took the checkout's place.
+    RootReplaced,
+    /// The call was cancelled, so only the next request is answered.
+    Cancelled,
+}
+
 /// Ask `tool` once at a head without a core and return its answer with the bases of A and of
-/// the head at the end. The second read never returns before the answer.
+/// the head at the end. The second read never returns before the answer. A
+/// `workspace` among the arguments stands for the checkout's own path.
 async fn stuck_second_read(
     tool: &str,
     mut arguments: serde_json::Value,
     pinned: bool,
     change: Change,
+    at_deadline: AtDeadline,
 ) -> [serde_json::Value; 3] {
     let checkout = Checkout::with_files(&files()).await;
     let runtime = checkout.runtime().await;
@@ -228,6 +242,12 @@ async fn stuck_second_read(
         json!({"indexGeneration":pin.index_generation.to_string(),
             "indexRevision":pin.index_revision})
     };
+    let root = checkout.identity.root.clone();
+    if arguments.get("workspace").is_some() {
+        // Only a Git checkout can be selected.
+        crate::mcp_protocol::git_selection(&root, &["init", "--quiet"]);
+        arguments["workspace"] = json!(root);
+    }
     let before = basis();
     if pinned {
         arguments["expectedBasis"] = before.clone();
@@ -236,9 +256,20 @@ async fn stuck_second_read(
     let (build, held) = std::sync::mpsc::channel::<()>();
     let held = std::sync::Mutex::new(held);
     let (waiting, waits) = std::sync::mpsc::channel();
+    // The hook runs under the owner's lock.
+    let hold_lock = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let holds = hold_lock.clone();
+    let (release_lock, locked) = std::sync::mpsc::channel::<()>();
+    let locked = std::sync::Mutex::new(locked);
     scheduler.set_architecture_hook_for_tests(Arc::new(move |point| match point {
         "architecture_published_waiting" => {
             let _ = waiting.send(());
+            if holds.load(Ordering::Acquire) {
+                let _ = locked
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(trellis::testing::HANG_BACKSTOP);
+            }
         }
         "architecture_apps" => {
             let _ = entered.send(());
@@ -250,7 +281,6 @@ async fn stuck_second_read(
         _ => {}
     }));
     // The published core is of other rules than these.
-    let root = checkout.identity.root.clone();
     let rules = root.join(".trellis/rules.toml");
     std::fs::write(&rules, RULES.replace("app", "first")).unwrap();
     let admissions = AtomicUsize::new(0);
@@ -258,7 +288,7 @@ async fn stuck_second_read(
     let (release_read, held) = std::sync::mpsc::channel::<()>();
     let held = std::sync::Mutex::new(held);
     let mut session = checkout.paused_session().await;
-    session.send("tools/call", json!({"name":tool,"arguments":arguments}));
+    let call = session.send("tools/call", json!({"name":tool,"arguments":arguments}));
     // The call's first read has ended, and A's build is held.
     for signal in [&waits, &reached] {
         signal
@@ -276,9 +306,9 @@ async fn stuck_second_read(
     }));
     if matches!(change, Change::Head | Change::HeadBuilt) {
         std::fs::write(root.join("src/new.rs"), "pub fn new() {}\n").unwrap();
-        let indexing = runtime.clone();
+        let (indexing, indexed) = (runtime.clone(), root.clone());
         tokio::task::spawn_blocking(move || {
-            indexing.cli_index(&trellis::indexer::IndexOptions::new(root))
+            indexing.cli_index(&trellis::indexer::IndexOptions::new(indexed))
         })
         .await
         .unwrap()
@@ -311,15 +341,53 @@ async fn stuck_second_read(
             .await
             .unwrap();
     }
+    let after = basis();
+    let mut other = checkout.paused_session().await;
+    let moved = root.with_extension("moved");
+    match at_deadline {
+        AtDeadline::Quiet => {}
+        AtDeadline::OwnerBusy => {
+            while waits.try_recv().is_ok() {}
+            hold_lock.store(true, Ordering::Release);
+            let arguments = references_of("directory", "src");
+            let params = json!({"name":"trellis_explore","arguments":arguments});
+            other.send("tools/call", params);
+            waits.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
+        }
+        AtDeadline::RootReplaced => {
+            std::fs::rename(&root, &moved).unwrap();
+            std::fs::create_dir(&root).unwrap();
+        }
+        AtDeadline::Cancelled => {
+            session.cancel(call);
+            // Its reply shows that the cancel before it was read.
+            session.request("tools/list", json!({}));
+        }
+    }
     // Only the deadline answers the call: its read is held until the answer is here.
     runtime.advance_mcp_clock_for_tests(trellis::mcp::CALL_DEADLINE);
-    session.send("tools/list", json!({}));
-    let mut replies = [session.reply(), session.reply()];
-    replies.sort_by_key(|reply| reply["id"].as_u64());
-    let after = basis();
+    let list = session.send("tools/list", json!({}));
+    let mut answer = json!(null);
+    loop {
+        let reply = session.reply();
+        if reply["id"] == list {
+            if at_deadline == AtDeadline::Cancelled || !answer.is_null() {
+                break;
+            }
+        } else {
+            assert_eq!(reply["id"], call);
+            answer = reply["result"]["structuredContent"].clone();
+            break;
+        }
+    }
+    if at_deadline == AtDeadline::RootReplaced {
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&moved, &root).unwrap();
+    }
+    hold_lock.store(false, Ordering::Release);
+    drop(release_lock);
     drop(release_read);
     drop(build);
-    let answer = replies[0]["result"]["structuredContent"].clone();
     [answer, before, after]
 }
 
@@ -333,12 +401,16 @@ fn references_of(kind: &str, target: &str) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stuck_second_read_of_a_moved_head_answers_its_build() {
     let show = json!({"schemaVersion":1,"target":"outside::outside"});
+    let mut selected = references_of("directory", "src");
+    selected["workspace"] = json!("its own");
     for (tool, arguments) in [
         ("trellis_explore", references_of("directory", "src")),
         ("trellis_explore", references_of("file", "src/outside.rs")),
+        ("trellis_explore", selected),
         ("trellis_show", show.clone()),
     ] {
-        let [answer, before, after] = stuck_second_read(tool, arguments, false, Change::Head).await;
+        let [answer, before, after] =
+            stuck_second_read(tool, arguments, false, Change::Head, AtDeadline::Quiet).await;
         assert_ne!(before, after);
         assert_eq!(answer["error"]["code"], "building", "{answer}");
         assert_eq!(answer["error"]["retryable"], true, "{answer}");
@@ -347,10 +419,18 @@ async fn a_stuck_second_read_of_a_moved_head_answers_its_build() {
         assert!(answer["workspace"].is_string(), "{answer}");
     }
     let pinned = references_of("directory", "src");
-    let [answer, _, after] = stuck_second_read("trellis_explore", pinned, true, Change::Head).await;
+    let [answer, _, after] = stuck_second_read(
+        "trellis_explore",
+        pinned,
+        true,
+        Change::Head,
+        AtDeadline::Quiet,
+    )
+    .await;
     assert_eq!(answer["error"]["code"], "revision_conflict", "{answer}");
     assert_eq!(answer["error"]["currentBasis"], after, "{answer}");
-    let [answer, _, after] = stuck_second_read("trellis_show", show, true, Change::Head).await;
+    let [answer, _, after] =
+        stuck_second_read("trellis_show", show, true, Change::Head, AtDeadline::Quiet).await;
     assert_eq!(answer["data"]["outcome"], "stale", "{answer}");
     assert_eq!(answer["evidenceBasis"], after, "{answer}");
 }
@@ -365,6 +445,7 @@ async fn a_change_during_the_stuck_second_read_answers_its_build() {
             references_of("directory", "src"),
             pinned,
             change,
+            AtDeadline::Quiet,
         )
         .await;
         assert_eq!(before, after);
@@ -385,7 +466,44 @@ async fn a_stuck_second_read_without_a_build_to_wait_for_is_deadline_exceeded() 
         (directory, Change::Nothing),
         (name, Change::Head),
     ] {
-        let [answer, ..] = stuck_second_read("trellis_explore", arguments, false, change).await;
+        let [answer, ..] = stuck_second_read(
+            "trellis_explore",
+            arguments,
+            false,
+            change,
+            AtDeadline::Quiet,
+        )
+        .await;
         assert_eq!(answer["error"]["code"], "deadline_exceeded", "{answer}");
+    }
+}
+
+/// The deadline's answer waits for nothing: with the owner's lock held it is
+/// `deadline_exceeded`, and the connection goes on. So it is when the checkout's place was
+/// taken, and a cancelled call gets no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stuck_second_read_settles_nothing_without_the_owner_or_the_checkout() {
+    let directory = references_of("directory", "src");
+    let mut selected = directory.clone();
+    selected["workspace"] = json!("its own");
+    for (arguments, at_deadline) in [
+        (directory.clone(), AtDeadline::OwnerBusy),
+        (directory.clone(), AtDeadline::RootReplaced),
+        (selected, AtDeadline::RootReplaced),
+        (directory, AtDeadline::Cancelled),
+    ] {
+        let [answer, ..] = stuck_second_read(
+            "trellis_explore",
+            arguments,
+            false,
+            Change::Head,
+            at_deadline,
+        )
+        .await;
+        if at_deadline == AtDeadline::Cancelled {
+            assert!(answer.is_null(), "{answer}");
+        } else {
+            assert_eq!(answer["error"]["code"], "deadline_exceeded", "{answer}");
+        }
     }
 }
