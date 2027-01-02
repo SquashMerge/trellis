@@ -31,7 +31,7 @@ No other `not_requested` entry has a `note`. The note counts toward the size of 
 - **The same question at the same `basis`** always has the same sections, because the count comes from that basis. At another basis, a folder can pass the limit in either direction.
 - **Pages:** a request with an `offset` names exactly one aspect, so it is never changed by this rule. The `declaration` section pages as before.
 - **`nextCall`** doesn't change. None asks for a directory without `aspects`.
-- **Waiting for the architecture:** as for a question that names `declaration`. So with `kind:"directory"` the answer doesn't wait for it. Without `kind`, finding the target still does.
+- **Waiting for the architecture** doesn't change: `declaration` of a directory needs it too.
 - **Errors** and the 5 s deadline don't change.
 
 `docs/mcp-tools.md` follows. The descriptions and input schemas of the tools stay. So does the output schema, which leaves the fields of an `omitted` entry open.
